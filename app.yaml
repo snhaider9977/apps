@@ -1,0 +1,315 @@
+trigger:
+  branches:
+    include:
+      - dev
+      - master
+  paths:
+    include:
+      - frontend/**
+      - azure-pipeline/frontend-pipeline.yml
+
+pool:
+  name: Default
+
+variables:
+  - name: FRONTEND_IMAGE_NAME
+    value: frontend-app
+
+  - name: TAG
+    value: $(Build.BuildId)
+
+stages:
+
+# =====================================================
+# BUILD DEV
+# =====================================================
+- stage: BuildDev
+  displayName: Build DEV Frontend
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/dev')
+
+  variables:
+    - group: dev-config
+
+  jobs:
+    - job: BuildDev
+      steps:
+        - checkout: self
+
+        - task: AzureCLI@2
+          displayName: Build and Push DEV Image
+          inputs:
+            azureSubscription: test-dev
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+
+              az acr build \
+                --registry $(ACR_NAME) \
+                --image $(FRONTEND_IMAGE_NAME):$(TAG) \
+                --file ./frontend/Dockerfile \
+                ./frontend
+
+# =====================================================
+# DEPLOY DEV
+# =====================================================
+- stage: DeployDev
+  displayName: Deploy DEV Frontend
+  dependsOn: BuildDev
+  condition: and(succeeded('BuildDev'), eq(variables['Build.SourceBranch'], 'refs/heads/dev'))
+
+  variables:
+    - group: dev-config
+
+  jobs:
+    - deployment: DeployDev
+      environment: dev
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: AzureCLI@2
+                displayName: Deploy DEV Container App
+                inputs:
+                  azureSubscription: test-dev
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+
+                    echo "Deploying: $FRONTEND_CONTAINER_APP"
+
+                    : "${FRONTEND_CONTAINER_APP:?Missing}"
+                    : "${RESOURCE_GROUP:?Missing}"
+                    : "${ACR_NAME:?Missing}"
+                    : "${ACR_LOGIN_SERVER:?Missing}"
+                    : "${APP_ENVIRONMENT_NAME:?Missing}"
+
+                    az extension add --name containerapp --upgrade -y
+
+                    # -------------------------------------------------
+                    # ENSURE ENVIRONMENT EXISTS
+                    # -------------------------------------------------
+                    if ! az containerapp env show \
+                      --name "$APP_ENVIRONMENT_NAME" \
+                      --resource-group "$RESOURCE_GROUP" > /dev/null 2>&1; then
+
+                      echo "❌ Environment missing. Create it first."
+                      exit 1
+                    fi
+
+                    echo "✅ Environment exists"
+
+                    # -------------------------------------------------
+                    # CREATE OR UPDATE APP
+                    # -------------------------------------------------
+                    if az containerapp show \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" > /dev/null 2>&1; then
+
+                      echo "🔁 Updating app..."
+
+                      az containerapp update \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --image "$ACR_LOGIN_SERVER/$(FRONTEND_IMAGE_NAME):$(TAG)"
+
+                    else
+
+                      echo "🚀 Creating app..."
+
+                      az containerapp create \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --environment "$APP_ENVIRONMENT_NAME" \
+                        --image "$ACR_LOGIN_SERVER/$(FRONTEND_IMAGE_NAME):$(TAG)" \
+                        --target-port 80 \
+                        --ingress external \
+                        --registry-server "$ACR_LOGIN_SERVER" \
+                        --system-assigned
+
+                      echo "⏳ Waiting for identity..."
+
+                      sleep 20
+
+                      PRINCIPAL_ID=$(az containerapp show \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --query identity.principalId -o tsv)
+
+                      ACR_ID=$(az acr show \
+                        --name "$ACR_NAME" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --query id -o tsv)
+
+                      echo "🔐 Assigning AcrPull role..."
+
+                      az role assignment create \
+                        --assignee-object-id "$PRINCIPAL_ID" \
+                        --assignee-principal-type ServicePrincipal \
+                        --role AcrPull \
+                        --scope "$ACR_ID" || true
+                    fi
+
+                    # -------------------------------------------------
+                    # ENSURE REGISTRY ATTACHED
+                    # -------------------------------------------------
+                    az containerapp registry set \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" \
+                      --server "$ACR_LOGIN_SERVER" \
+                      --identity system
+
+                    # -------------------------------------------------
+                    # VERIFY
+                    # -------------------------------------------------
+                    az containerapp show \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" \
+                      --query properties.provisioningState -o tsv
+
+                env:
+                  FRONTEND_CONTAINER_APP: $(FRONTEND_CONTAINER_APP)
+                  RESOURCE_GROUP: $(RESOURCE_GROUP)
+                  ACR_LOGIN_SERVER: $(ACR_LOGIN_SERVER)
+                  ACR_NAME: $(ACR_NAME)
+                  APP_ENVIRONMENT_NAME: $(APP_ENVIRONMENT_NAME)
+
+# =====================================================
+# BUILD PROD
+# =====================================================
+- stage: BuildProd
+  displayName: Build PROD Frontend
+  condition: eq(variables['Build.SourceBranch'], 'refs/heads/master')
+
+  variables:
+    - group: prod-config
+
+  jobs:
+    - job: BuildProd
+      steps:
+        - checkout: self
+
+        - task: AzureCLI@2
+          displayName: Build and Push PROD Image
+          inputs:
+            azureSubscription: test-prod
+            scriptType: bash
+            scriptLocation: inlineScript
+            inlineScript: |
+              set -e
+
+              az acr build \
+                --registry $(ACR_NAME) \
+                --image $(FRONTEND_IMAGE_NAME):$(TAG) \
+                --file ./frontend/Dockerfile \
+                ./frontend
+
+# =====================================================
+# DEPLOY PROD
+# =====================================================
+- stage: DeployProd
+  displayName: Deploy PROD Frontend
+  dependsOn: BuildProd
+  condition: and(succeeded('BuildProd'), eq(variables['Build.SourceBranch'], 'refs/heads/master'))
+
+  variables:
+    - group: prod-config
+
+  jobs:
+    - deployment: DeployProd
+      environment: production
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - task: AzureCLI@2
+                displayName: Deploy PROD Container App
+                inputs:
+                  azureSubscription: test-prod
+                  scriptType: bash
+                  scriptLocation: inlineScript
+                  inlineScript: |
+                    set -e
+
+                    echo "Deploying: $FRONTEND_CONTAINER_APP"
+
+                    : "${FRONTEND_CONTAINER_APP:?Missing}"
+                    : "${RESOURCE_GROUP:?Missing}"
+                    : "${ACR_NAME:?Missing}"
+                    : "${ACR_LOGIN_SERVER:?Missing}"
+                    : "${APP_ENVIRONMENT_NAME:?Missing}"
+
+                    az extension add --name containerapp --upgrade -y
+
+                    if ! az containerapp env show \
+                      --name "$APP_ENVIRONMENT_NAME" \
+                      --resource-group "$RESOURCE_GROUP" > /dev/null 2>&1; then
+
+                      echo "❌ Environment missing"
+                      exit 1
+                    fi
+
+                    if az containerapp show \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" > /dev/null 2>&1; then
+
+                      echo "🔁 Updating app..."
+
+                      az containerapp update \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --image "$ACR_LOGIN_SERVER/$(FRONTEND_IMAGE_NAME):$(TAG)"
+
+                    else
+
+                      echo "🚀 Creating app..."
+
+                      az containerapp create \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --environment "$APP_ENVIRONMENT_NAME" \
+                        --image "$ACR_LOGIN_SERVER/$(FRONTEND_IMAGE_NAME):$(TAG)" \
+                        --target-port 80 \
+                        --ingress external \
+                        --registry-server "$ACR_LOGIN_SERVER" \
+                        --system-assigned
+
+                      sleep 20
+
+                      PRINCIPAL_ID=$(az containerapp show \
+                        --name "$FRONTEND_CONTAINER_APP" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --query identity.principalId -o tsv)
+
+                      ACR_ID=$(az acr show \
+                        --name "$ACR_NAME" \
+                        --resource-group "$RESOURCE_GROUP" \
+                        --query id -o tsv)
+
+                      az role assignment create \
+                        --assignee-object-id "$PRINCIPAL_ID" \
+                        --assignee-principal-type ServicePrincipal \
+                        --role AcrPull \
+                        --scope "$ACR_ID" || true
+                    fi
+
+                    az containerapp registry set \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" \
+                      --server "$ACR_LOGIN_SERVER" \
+                      --identity system
+
+                    az containerapp show \
+                      --name "$FRONTEND_CONTAINER_APP" \
+                      --resource-group "$RESOURCE_GROUP" \
+                      --query properties.provisioningState -o tsv
+
+                env:
+                  FRONTEND_CONTAINER_APP: $(FRONTEND_CONTAINER_APP)
+                  RESOURCE_GROUP: $(RESOURCE_GROUP)
+                  ACR_LOGIN_SERVER: $(ACR_LOGIN_SERVER)
+                  ACR_NAME: $(ACR_NAME)
+                  APP_ENVIRONMENT_NAME: $(APP_ENVIRONMENT_NAME)
